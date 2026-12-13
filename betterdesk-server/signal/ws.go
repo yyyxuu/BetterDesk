@@ -350,7 +350,7 @@ func (s *Server) wsSignalLoop(wsc *codec.WSConn) {
 
 		case msg.GetIceCandidate() != nil:
 			// WebRTC trickle ICE between two new peers (WS transport).
-			s.handleIceCandidate(msg.GetIceCandidate())
+			s.handleIceCandidate(msg.GetIceCandidate(), remoteAddr)
 
 		case msg.GetHttpProxyRequest() != nil:
 			req := msg.GetHttpProxyRequest()

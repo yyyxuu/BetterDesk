@@ -304,6 +304,13 @@ func (s *Server) requiresRelayOnlyCompatibility(peerID string) bool {
 // handleUDPMessage dispatches a UDP message to the appropriate handler.
 func (s *Server) handleUDPMessage(msg *pb.RendezvousMessage, raddr *net.UDPAddr) {
 	switch {
+	case msg.GetTestNatRequest() != nil:
+		// A UDP probe needs only the mapping of this socket, never a ConfigUpdate.
+		s.sendUDP(&pb.RendezvousMessage{
+			Union: &pb.RendezvousMessage_TestNatResponse{
+				TestNatResponse: &pb.TestNatResponse{Port: int32(raddr.Port)},
+			},
+		}, raddr)
 	case msg.GetRegisterPeer() != nil:
 		s.handleRegisterPeer(msg.GetRegisterPeer(), raddr)
 	case msg.GetRegisterPk() != nil:
@@ -385,6 +392,8 @@ func (s *Server) allowSignalConnection(clientHost string) bool {
 // target's response later via tcpPunchConns.
 func (s *Server) handleMessage(msg *pb.RendezvousMessage, raddr net.Addr) *pb.RendezvousMessage {
 	switch {
+	case msg.GetTestNatRequest() != nil:
+		return s.handleTestNat(msg.GetTestNatRequest(), raddr)
 	case msg.GetRegisterPk() != nil:
 		return s.handleRegisterPkTCP(msg.GetRegisterPk(), raddr)
 	case msg.GetPunchHoleRequest() != nil:
@@ -425,7 +434,7 @@ func (s *Server) handleMessage(msg *pb.RendezvousMessage, raddr net.Addr) *pb.Re
 		return nil
 	case msg.GetIceCandidate() != nil:
 		// WebRTC trickle ICE between two new peers; forward and stay silent.
-		s.handleIceCandidate(msg.GetIceCandidate())
+		s.handleIceCandidate(msg.GetIceCandidate(), raddr.String())
 		return nil
 	case msg.GetHc() != nil:
 		return &pb.RendezvousMessage{
@@ -969,6 +978,30 @@ func (s *Server) processIDChange(msg *pb.RegisterPk, addrStr string) *pb.Rendezv
 	return registerPkResponse(pb.RegisterPkResponse_OK)
 }
 
+// Remember whether the initiator offered IPv6 on a permitted punch. A target
+// behind symmetric IPv4 NAT can answer that punch with a RelayResponse.
+func (s *Server) beginPunch(msg *pb.PunchHoleRequest, addr *net.UDPAddr, initiatorID string, relayOnly bool) (forceRelay bool) {
+	forceRelay = relayOnly || msg.ForceRelay || isLegacyOutboundInitiator(initiatorID) ||
+		s.shouldForceRelayForPeers(initiatorID, msg.Id) || s.requiresRelayOnlyCompatibility(msg.Id)
+	s.storePendingRelay(msg.Id, addr, addr, "", initiatorID, !forceRelay && len(msg.SocketAddrV6) > 0)
+	return forceRelay
+}
+
+func (s *Server) punchResponseIPv6(targetID string, initiator *net.UDPAddr, raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	pending := s.getPendingRelay(targetID, initiator)
+	if pending == nil || !pending.allowIPv6 {
+		return nil
+	}
+	addr, err := crypto.DecodeAddr(raw)
+	if err != nil || addr.Port == 0 || addr.IP.To4() != nil || !addr.IP.IsGlobalUnicast() || addr.IP.IsPrivate() {
+		return nil
+	}
+	return raw
+}
+
 // handlePunchHoleRequest processes a hole-punch request from the initiator.
 func (s *Server) handlePunchHoleRequest(msg *pb.PunchHoleRequest, raddr *net.UDPAddr) {
 	connection := s.cfg.ConnectionSettings()
@@ -1051,14 +1084,7 @@ func (s *Server) handlePunchHoleRequest(msg *pb.PunchHoleRequest, raddr *net.UDP
 
 	s.recordConnectionSession(raddr, initiatorID, targetID, msg.GetToken(), "punch_hole", "")
 
-	// Correlate initiator identity for a later RelayResponse on shared NAT (#399).
-	s.storePendingUUID(targetID, raddr, "", initiatorID)
-
-	// If force relay or always use relay
-	if msg.ForceRelay || connection.AlwaysUseRelay || hairpin ||
-		isLegacyOutboundInitiator(initiatorID) ||
-		s.shouldForceRelayForPeers(initiatorID, targetID) ||
-		s.requiresRelayOnlyCompatibility(targetID) {
+	if s.beginPunch(msg, raddr, initiatorID, connection.AlwaysUseRelay || hairpin) {
 		log.Printf("[signal] PunchHole: force relay for %s", targetID)
 		s.sendRelayResponse(target, raddr, msg, relayServer, initiatorID)
 		return
@@ -1251,9 +1277,6 @@ func (s *Server) handlePunchHoleRequestTCPWithHint(msg *pb.PunchHoleRequest, rad
 
 	s.recordConnectionSession(raddr, initiatorID, targetID, msg.GetToken(), "punch_hole", "")
 
-	// Correlate initiator identity for a later RelayResponse on shared NAT (#399).
-	s.storePendingUUID(targetID, raddr, "", initiatorID)
-
 	// ForceRelay or AlwaysUseRelay: return PunchHoleResponse with SYMMETRIC NAT
 	// type instead of RelayResponse. This tells the client that direct P2P is
 	// impossible and it should fall back to relay via RequestRelay.
@@ -1269,10 +1292,7 @@ func (s *Server) handlePunchHoleRequestTCPWithHint(msg *pb.PunchHoleRequest, rad
 	// PunchHoleResponse), generate their own UUID, and connect to relay with it
 	// — while the target connects with the server's UUID. This broke relay
 	// pairing every time (Issue #66).
-	if msg.ForceRelay || connection.AlwaysUseRelay || hairpin ||
-		isLegacyOutboundInitiator(initiatorID) ||
-		s.shouldForceRelayForPeers(initiatorID, targetID) ||
-		s.requiresRelayOnlyCompatibility(targetID) {
+	if s.beginPunch(msg, raddr, initiatorID, connection.AlwaysUseRelay || hairpin) {
 		log.Printf("[signal] PunchHole (TCP): force relay for %s (returning SYMMETRIC to let client drive relay UUID)", targetID)
 
 		// Do NOT punch the target here.
@@ -1345,6 +1365,9 @@ func (s *Server) handlePunchHoleRequestTCPWithHint(msg *pb.PunchHoleRequest, rad
 				WebrtcSdpOffer: msg.WebrtcSdpOffer,
 			},
 		},
+	}
+	if msg.WebrtcSdpOffer != "" {
+		s.rememberIceReturnRoute(punchHole.GetPunchHole().SocketAddr, raddr, targetID)
 	}
 	if s.sendToPeer(targetID, punchHole) {
 		log.Printf("[signal] PunchHole (TCP): forwarded to target %s (connType=%s)", targetID, target.ConnType)
@@ -1497,9 +1520,11 @@ func (s *Server) handlePunchHoleSent(phs *pb.PunchHoleSent, senderAddr *net.UDPA
 	}
 
 	phr := &pb.PunchHoleResponse{
-		SocketAddr:  crypto.EncodeAddr(senderAddr),
-		Pk:          signedPk,
-		RelayServer: relayServer,
+		SocketAddr:   crypto.EncodeAddr(senderAddr),
+		SocketAddrV6: s.punchResponseIPv6(targetID, initiatorAddr, phs.SocketAddrV6),
+		IsUdp:        viaUDP,
+		Pk:           signedPk,
+		RelayServer:  relayServer,
 		// WebRTC answer from the target; without it two new peers cannot finish
 		// transport negotiation and fall back to a relay path that never pairs.
 		WebrtcSdpAnswer: phs.WebrtcSdpAnswer,
@@ -1843,7 +1868,7 @@ func (s *Server) handleRequestRelayTCP(msg *pb.RequestRelay, raddr *net.UDPAddr,
 		},
 	}
 	// Store the UUID so we can recover it if target responds with empty UUID.
-	s.storePendingRelay(targetID, raddr, advertisedAddr, relayUUID, initiatorID)
+	s.storePendingRelay(targetID, raddr, advertisedAddr, relayUUID, initiatorID, false)
 	if s.sendToPeer(targetID, reqRelay) {
 		log.Printf("[signal] RequestRelay (TCP): forwarded to %s (connType=%s) secure=%v relay_to_target=%s",
 			targetID, target.ConnType, msg.Secure, reqRelay.GetRequestRelay().GetRelayServer())
@@ -2073,7 +2098,7 @@ func (s *Server) handleRelayResponseForward(msg *pb.RendezvousMessage, senderAdd
 	// compatibility address so clients can decode the remote peer metadata
 	// without receiving the initiator's routing address.
 	rr.SocketAddr = encodeRelayResponsePeerSocketAddr(target)
-	rr.SocketAddrV6 = nil
+	rr.SocketAddrV6 = s.punchResponseIPv6(targetID, forwardAddr, rr.SocketAddrV6)
 
 	// LAN detection: use LAN relay only for genuine LAN cases. Shared public IP
 	// peers keep the public relay to avoid NAT hairpin failures (#121).
@@ -2247,21 +2272,29 @@ func relayAdvertisedToTarget(target *peer.Entry, fallback string, hint relayShap
 	return fallback
 }
 
-// handleIceCandidate relays a WebRTC trickle-ICE candidate from one peer to
-// another. Recent RustDesk clients exchange candidates through the rendezvous
-// server while negotiating a WebRTC transport; dropping them (the union member
-// did not exist before) leaves two new peers unable to complete negotiation.
-//
-// IceCandidate carries the destination peer id in `id` and the sender's
-// session key, so no additional routing state is required. Unknown or offline
-// targets are ignored: candidates are advisory and trickle may continue.
-func (s *Server) handleIceCandidate(msg *pb.IceCandidate) {
+// ICE offers route by target ID; answers echo the PunchHole return route.
+func (s *Server) handleIceCandidate(msg *pb.IceCandidate, sender string) {
 	if msg == nil {
 		return
 	}
 	targetID := strings.TrimSpace(msg.Id)
 	if targetID == "" {
-		log.Printf("[signal] IceCandidate without target id ignored")
+		route, ok := s.iceReturnRoutes.Load(string(msg.SocketAddr))
+		if !ok || sender == "" || msg.SessionKey == "" {
+			return
+		}
+		ice := route.(*iceReturnRoute)
+		addr, err := net.ResolveUDPAddr("udp", sender)
+		if err != nil || time.Since(ice.createdAt) > iceReturnTTL ||
+			!s.relayResponseSourceMatchesTarget(ice.targetID, addr) {
+			return
+		}
+		if id := s.peerIDForAddr(addr); id != "" && id != ice.targetID {
+			return
+		}
+		if err := ice.write(&pb.RendezvousMessage{Union: &pb.RendezvousMessage_IceCandidate{IceCandidate: msg}}); err != nil {
+			log.Printf("[signal] ICE return route write: %v", err)
+		}
 		return
 	}
 	target := s.peers.Get(targetID)
@@ -2278,7 +2311,7 @@ func (s *Server) handleIceCandidate(msg *pb.IceCandidate) {
 	}
 }
 
-// handleTestNat handles NAT type detection (TCP port 21115).
+// handleTestNat reports the observed TCP port on both signal and NAT listeners.
 // M8: Also sends ConfigUpdate with relay/rendezvous server info for clients ≥1.3.x.
 func (s *Server) handleTestNat(msg *pb.TestNatRequest, raddr net.Addr) *pb.RendezvousMessage {
 	// Extract the source port from the remote address

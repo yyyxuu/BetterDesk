@@ -36,7 +36,7 @@ func TestPendingRelayAdvertisedAddressResolvesCorrelationEndpoint(t *testing.T) 
 	correlation := udpAddr("203.0.113.50", 59999)
 	advertised := udpAddr("203.0.113.50", 0)
 
-	srv.storePendingRelay("CORRTARGETWS", correlation, advertised, "corr-ws-session", "CORRWSINIT")
+	srv.storePendingRelay("CORRTARGETWS", correlation, advertised, "corr-ws-session", "CORRWSINIT", false)
 
 	pending := srv.getPendingRelayByAdvertised("CORRTARGETWS", advertised)
 	if pending == nil {
@@ -180,6 +180,80 @@ func TestRelayResponseForwardUsesPendingInitiatorOnSharedNAT(t *testing.T) {
 	}
 	if relay.AuthorizeRelayPair(relayUUID, "OFFICE_OTHER", "EXT_TARGET") {
 		t.Fatal("must not rebind ticket to wrong same-NAT peer")
+	}
+}
+
+func TestPunchResponseTransports(t *testing.T) {
+	initiatorV6 := cryptopkg.EncodeAddr(udpAddr("2001:db8::1", 51001))
+	targetV6 := cryptopkg.EncodeAddr(udpAddr("2001:db8::2", 52002))
+	for _, tc := range []struct {
+		name       string
+		udp, relay bool
+		forceRelay bool
+		candidate  []byte
+		wantV6     []byte
+	}{
+		{name: "UDP punch", udp: true, candidate: targetV6, wantV6: targetV6},
+		{name: "TCP punch", candidate: targetV6, wantV6: targetV6},
+		{name: "IPv4 relay with IPv6 punch", relay: true, candidate: targetV6, wantV6: targetV6},
+		{name: "forced relay", relay: true, forceRelay: true, candidate: targetV6},
+		{name: "invalid IPv6 port", relay: true, candidate: cryptopkg.EncodeAddr(udpAddr("2001:db8::2", 0))},
+		{name: "IPv4 in IPv6 field", udp: true, candidate: cryptopkg.EncodeAddr(udpAddr("203.0.113.2", 52002))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newTestSignalServer(t, config.EnrollmentModeOpen)
+			recv, initiator := attachTestUDPPair(t, srv)
+			target := udpAddr("203.0.113.80", 52100)
+			putOnlinePeer(srv, "PUNCHINIT", initiator.IP.String(), initiator.Port, peer.ConnUDP)
+			putOnlinePeer(srv, "PUNCHTARGET", target.IP.String(), target.Port, peer.ConnUDP)
+
+			var punch *pb.PunchHole
+			srv.udpSink = func(msg *pb.RendezvousMessage, _ *net.UDPAddr) { punch = msg.GetPunchHole() }
+			srv.handlePunchHoleRequestTCP(&pb.PunchHoleRequest{
+				Id: "PUNCHTARGET", SocketAddrV6: initiatorV6, ForceRelay: tc.forceRelay,
+			}, initiator)
+			srv.udpSink = nil
+			defer srv.cancelPunchFallback(normalizeAddrKey(initiator.String()))
+			if tc.forceRelay {
+				if punch != nil {
+					t.Fatal("forced relay sent a punch to the target")
+				}
+			} else if !bytes.Equal(punch.GetSocketAddrV6(), initiatorV6) {
+				t.Fatal("target did not receive the initiator IPv6 candidate")
+			}
+
+			var gotV6 []byte
+			if tc.relay {
+				srv.handleMessage(&pb.RendezvousMessage{Union: &pb.RendezvousMessage_RelayResponse{
+					RelayResponse: &pb.RelayResponse{
+						SocketAddr: cryptopkg.EncodeAddr(initiator), SocketAddrV6: tc.candidate,
+						Uuid: "target-relay-uuid", Union: &pb.RelayResponse_Id{Id: "PUNCHTARGET"},
+					},
+				}}, target)
+				rr := readUDPRendezvous(t, recv).GetRelayResponse()
+				if rr.GetUuid() != "target-relay-uuid" {
+					t.Fatalf("unexpected relay response: %v", rr)
+				}
+				gotV6 = rr.SocketAddrV6
+			} else {
+				msg := &pb.RendezvousMessage{Union: &pb.RendezvousMessage_PunchHoleSent{
+					PunchHoleSent: &pb.PunchHoleSent{Id: "PUNCHTARGET", SocketAddr: punch.SocketAddr, SocketAddrV6: tc.candidate},
+				}}
+				if tc.udp {
+					srv.handleUDPMessage(msg, target)
+				} else {
+					srv.handleMessage(msg, target)
+				}
+				resp := readUDPRendezvous(t, recv).GetPunchHoleResponse()
+				if resp == nil || resp.IsUdp != tc.udp {
+					t.Fatalf("punch response = %v, want is_udp=%t", resp, tc.udp)
+				}
+				gotV6 = resp.SocketAddrV6
+			}
+			if !bytes.Equal(gotV6, tc.wantV6) {
+				t.Fatalf("socket_addr_v6 = %x, want %x", gotV6, tc.wantV6)
+			}
+		})
 	}
 }
 

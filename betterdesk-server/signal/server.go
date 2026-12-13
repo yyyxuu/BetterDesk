@@ -54,6 +54,7 @@ type pendingUUID struct {
 	initiatorID     string
 	correlationAddr string
 	advertisedAddr  string
+	allowIPv6       bool
 	createdAt       time.Time
 }
 
@@ -68,6 +69,29 @@ type pendingPunch struct {
 	timer     *time.Timer
 	fired     atomic.Bool
 	createdAt time.Time
+}
+
+const iceReturnTTL = 30 * time.Second
+
+type iceReturnRoute struct {
+	targetID  string
+	createdAt time.Time
+	write     func(*pb.RendezvousMessage) error
+}
+
+// Bind the echoed wire address to the exact live connection, including for
+// WebSocket offers whose advertised address omits the port.
+func (s *Server) rememberIceReturnRoute(wireAddr []byte, initiator *net.UDPAddr, targetID string) {
+	key := normalizeAddrKey(initiator.String())
+	var write func(*pb.RendezvousMessage) error
+	if val, ok := s.tcpPunchConns.Load(key); ok {
+		write = val.(*tcpPunchConn).writeProto
+	} else if val, ok := s.wsPunchConns.Load(key); ok {
+		write = val.(*codec.WSConn).WriteMessage
+	} else {
+		return
+	}
+	s.iceReturnRoutes.Store(string(wireAddr), &iceReturnRoute{targetID: targetID, createdAt: time.Now(), write: write})
 }
 
 // writeProto sends a protobuf message, using encryption if the connection is secure.
@@ -143,6 +167,7 @@ type Server struct {
 	// back to the pending session. This keeps legacy clients without a UUID
 	// correlated after WebSocket mode stops advertising the proxy port.
 	pendingRelayByAdvertised sync.Map // map[targetID + "\x00" + advertisedAddr]*pendingUUID
+	iceReturnRoutes          sync.Map // echoed PunchHole.socket_addr → *iceReturnRoute
 
 	// pendingPunches tracks P2P-first fallback timers per initiator address
 	// (issue #157). Key=normalizeAddrKey(initiatorAddr), Value=*pendingPunch.
@@ -760,6 +785,7 @@ func (s *Server) logAndCheckKeepAlive(msg *pb.RendezvousMessage, addrKey string,
 		log.Printf("[signal] TCP msg from %s%s: HttpProxyRequest (method=%s path=%s)", addrKey, tag, req.GetMethod(), req.GetPath())
 	case msg.GetIceCandidate() != nil:
 		log.Printf("[signal] TCP msg from %s%s: IceCandidate (target=%s)", addrKey, tag, msg.GetIceCandidate().GetId())
+		return true
 	case msg.GetPunchHoleRequest() != nil:
 		phr := msg.GetPunchHoleRequest()
 		if phr.GetWebrtcSdpOffer() != "" {
@@ -1096,6 +1122,12 @@ func (s *Server) cleanupTCPPunchConns() {
 			if uuidEvicted > 0 {
 				log.Printf("[signal] Pending relay UUIDs cleanup: evicted %d stale entries", uuidEvicted)
 			}
+			s.iceReturnRoutes.Range(func(key, value any) bool {
+				if now.Sub(value.(*iceReturnRoute).createdAt) > iceReturnTTL {
+					s.iceReturnRoutes.CompareAndDelete(key, value)
+				}
+				return true
+			})
 
 			s.maybeWarnSharedNATRelayDisabled()
 
@@ -1168,7 +1200,7 @@ func pendingRelayAdvertisedKey(targetID, advertisedAddr string) string {
 // ticket yet; initiatorID should still be recorded so the reverse path does
 // not resolve via FindByIP on shared NAT.
 func (s *Server) storePendingUUID(targetID string, initiatorAddr *net.UDPAddr, uuid, initiatorID string) {
-	s.storePendingRelay(targetID, initiatorAddr, initiatorAddr, uuid, initiatorID)
+	s.storePendingRelay(targetID, initiatorAddr, initiatorAddr, uuid, initiatorID, false)
 }
 
 // storePendingRelay stores both addresses involved in a relay session.
@@ -1176,7 +1208,7 @@ func (s *Server) storePendingUUID(targetID string, initiatorAddr *net.UDPAddr, u
 // advertisedAddr is the endpoint encoded into RequestRelay.socket_addr and
 // therefore visible to the target client. They are normally identical for
 // native UDP/TCP clients, but differ for WSS sessions behind a proxy.
-func (s *Server) storePendingRelay(targetID string, correlationAddr, advertisedAddr *net.UDPAddr, uuid, initiatorID string) {
+func (s *Server) storePendingRelay(targetID string, correlationAddr, advertisedAddr *net.UDPAddr, uuid, initiatorID string, allowIPv6 bool) {
 	if targetID == "" && uuid == "" {
 		return
 	}
@@ -1187,6 +1219,7 @@ func (s *Server) storePendingRelay(targetID string, correlationAddr, advertisedA
 		initiatorID:     initiatorID,
 		correlationAddr: "",
 		advertisedAddr:  "",
+		allowIPv6:       allowIPv6,
 		createdAt:       time.Now(),
 	}
 	if correlationAddr != nil {

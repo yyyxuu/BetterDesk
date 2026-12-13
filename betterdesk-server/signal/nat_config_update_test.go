@@ -8,6 +8,26 @@ import (
 	pb "github.com/unitronix/betterdesk-server/proto"
 )
 
+func TestSignalPortTestNat(t *testing.T) {
+	srv, _ := newTestSignalServer(t, config.EnrollmentModeOpen)
+	srv.cfg.RendezvousServers = "desk.example.com"
+	msg := &pb.RendezvousMessage{Union: &pb.RendezvousMessage_TestNatRequest{
+		TestNatRequest: &pb.TestNatRequest{Serial: 7},
+	}}
+	tcp := &net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 51234}
+	resp := srv.handleMessage(msg, tcp).GetTestNatResponse()
+	if resp.GetPort() != int32(tcp.Port) || resp.GetCu().GetSerial() != 8 {
+		t.Fatalf("TCP NAT response = %v, want source port and config update", resp)
+	}
+
+	recv, udp := attachTestUDPPair(t, srv)
+	srv.handleUDPMessage(msg, udp)
+	resp = readUDPRendezvous(t, recv).GetTestNatResponse()
+	if resp.GetPort() != int32(udp.Port) || resp.GetCu() != nil {
+		t.Fatalf("UDP NAT response = %v, want only source port %d", resp, udp.Port)
+	}
+}
+
 // ConfigUpdate.rendezvous_servers tells the client which ID server to use.
 // Advertising relay addresses there makes newer clients reconnect their signal
 // socket to the relay port and stop answering punch/relay requests, so every

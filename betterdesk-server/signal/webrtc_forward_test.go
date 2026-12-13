@@ -3,7 +3,9 @@ package signal
 import (
 	"net"
 	"testing"
+	"time"
 
+	"github.com/unitronix/betterdesk-server/codec"
 	"github.com/unitronix/betterdesk-server/config"
 	cryptopkg "github.com/unitronix/betterdesk-server/crypto"
 	"github.com/unitronix/betterdesk-server/peer"
@@ -91,7 +93,7 @@ func TestHandleIceCandidateForwardsToTargetPeer(t *testing.T) {
 		Id:         "ICETARGET1",
 		SessionKey: "sess-1",
 		Candidate:  "candidate:1 1 UDP 2130706431 203.0.113.90 50000 typ host",
-	})
+	}, "")
 
 	msg := readUDPRendezvous(t, recv)
 	ice := msg.GetIceCandidate()
@@ -106,6 +108,60 @@ func TestHandleIceCandidateForwardsToTargetPeer(t *testing.T) {
 func TestHandleIceCandidateIgnoresUnknownTarget(t *testing.T) {
 	srv, _ := newTestSignalServer(t, config.EnrollmentModeOpen)
 	// Must not panic or allocate pending state for a missing peer.
-	srv.handleIceCandidate(&pb.IceCandidate{Id: "NOSUCHPEER", Candidate: "candidate:x"})
-	srv.handleIceCandidate(&pb.IceCandidate{})
+	srv.handleIceCandidate(&pb.IceCandidate{Id: "NOSUCHPEER", Candidate: "candidate:x"}, "")
+	srv.handleIceCandidate(&pb.IceCandidate{}, "")
+}
+
+type iceTestConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c iceTestConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestICECandidatesKeepSignalConnectionAndReturnToOffer(t *testing.T) {
+	srv, _ := newTestSignalServer(t, config.EnrollmentModeOpen)
+	recv, target := attachTestUDPPair(t, srv)
+	putOnlinePeer(srv, "ICETARGET1", target.IP.String(), target.Port, peer.ConnUDP)
+	addr := udpAddr("203.0.113.61", 51000)
+	putOnlinePeer(srv, "ICEINIT1", addr.IP.String(), addr.Port, peer.ConnTCP)
+	client, server := net.Pipe()
+	t.Cleanup(func() { client.Close(); server.Close() })
+	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	key := normalizeAddrKey(addr.String())
+	go func() {
+		defer server.Close()
+		srv.handlePlainTCPConn(iceTestConn{Conn: server, remote: addr}, key, &pb.RendezvousMessage{
+			Union: &pb.RendezvousMessage_PunchHoleRequest{PunchHoleRequest: &pb.PunchHoleRequest{
+				Id: "ICETARGET1", WebrtcSdpOffer: "offer",
+			}},
+		})
+	}()
+	defer srv.cancelPunchFallback(key)
+	punch := readUDPRendezvous(t, recv).GetPunchHole()
+	if punch == nil {
+		t.Fatal("expected authorized WebRTC punch")
+	}
+	packet := func(ice *pb.IceCandidate) *pb.RendezvousMessage {
+		return &pb.RendezvousMessage{Union: &pb.RendezvousMessage_IceCandidate{IceCandidate: ice}}
+	}
+	for _, candidate := range []string{"first", "second"} {
+		if err := codec.WriteRawProto(client, packet(&pb.IceCandidate{Id: "ICETARGET1", SessionKey: "test", Candidate: candidate})); err != nil {
+			t.Fatal(err)
+		}
+		if got := readUDPRendezvous(t, recv).GetIceCandidate().GetCandidate(); got != candidate {
+			t.Fatalf("outbound candidate = %q, want %q", got, candidate)
+		}
+	}
+	answer := &pb.IceCandidate{SocketAddr: punch.SocketAddr, SessionKey: "test", Candidate: "answer"}
+	go func() {
+		srv.handleIceCandidate(&pb.IceCandidate{SocketAddr: punch.SocketAddr, SessionKey: "test", Candidate: "wrong source"}, "203.0.113.99:52000")
+		srv.handleIceCandidate(answer, target.String())
+	}()
+	got, err := codec.ReadRawProto(client, time.Second)
+	if err != nil || got.GetIceCandidate().GetCandidate() != "answer" {
+		t.Fatalf("return candidate = %v, %v", got, err)
+	}
 }
