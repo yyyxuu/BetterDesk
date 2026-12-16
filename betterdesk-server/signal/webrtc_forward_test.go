@@ -83,6 +83,27 @@ func TestHandlePunchHoleSentForwardsWebRTCSDPAnswer(t *testing.T) {
 	}
 }
 
+func TestICECandidateMetadata(t *testing.T) {
+	for _, tt := range []struct {
+		candidate               string
+		kind, family, transport string
+	}{
+		{`{"candidate":"candidate:1234 1 udp 1 2001:db8::10 40000 typ relay raddr :: rport 0","sdpMid":"0"}`, "relay", "ipv6", "udp"},
+		{`{"candidate":"broken"`, "unknown", "unknown", "unknown"},
+		{"candidate:1 1 udp 1 203.0.113.90 50000 typ srflx raddr 10.0.0.1 rport 1234", "srflx", "ipv4", "udp"},
+		{"a=candidate:2 1 TCP 1 2001:db8::1 9 typ host tcptype active", "host", "ipv6", "tcp"},
+		{"candidate:3 1 udp 1 hidden.local 50000 typ host", "host", "mdns", "udp"},
+		{"candidate:4 1 secret 1 hidden.example 50000 typ secret", "unknown", "unknown", "unknown"},
+		{"candidate:secret", "unknown", "unknown", "unknown"},
+	} {
+		kind, family, transport := iceCandidateMetadata(tt.candidate)
+		if kind != tt.kind || family != tt.family || transport != tt.transport {
+			t.Errorf("metadata for %q = %s/%s/%s, want %s/%s/%s", tt.candidate,
+				kind, family, transport, tt.kind, tt.family, tt.transport)
+		}
+	}
+}
+
 func TestHandleIceCandidateForwardsToTargetPeer(t *testing.T) {
 	srv, _ := newTestSignalServer(t, config.EnrollmentModeOpen)
 

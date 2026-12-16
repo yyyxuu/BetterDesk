@@ -784,7 +784,6 @@ func (s *Server) logAndCheckKeepAlive(msg *pb.RendezvousMessage, addrKey string,
 		req := msg.GetHttpProxyRequest()
 		log.Printf("[signal] TCP msg from %s%s: HttpProxyRequest (method=%s path=%s)", addrKey, tag, req.GetMethod(), req.GetPath())
 	case msg.GetIceCandidate() != nil:
-		log.Printf("[signal] TCP msg from %s%s: IceCandidate (target=%s)", addrKey, tag, msg.GetIceCandidate().GetId())
 		return true
 	case msg.GetPunchHoleRequest() != nil:
 		phr := msg.GetPunchHoleRequest()

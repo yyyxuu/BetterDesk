@@ -2272,33 +2272,86 @@ func relayAdvertisedToTarget(target *peer.Entry, fallback string, hint relayShap
 	return fallback
 }
 
+// iceCandidateMetadata reports only fixed labels from an untrusted SDP candidate.
+func iceCandidateMetadata(candidate string) (kind, family, transport string) {
+	kind, family, transport = "unknown", "unknown", "unknown"
+	// RustDesk wraps the SDP line in RTCIceCandidateInit JSON.
+	candidate = strings.TrimSpace(candidate)
+	if len(candidate) > 4096 {
+		return
+	}
+	if strings.HasPrefix(candidate, "{") {
+		var init struct {
+			Candidate string `json:"candidate"`
+		}
+		if json.Unmarshal([]byte(candidate), &init) != nil {
+			return
+		}
+		candidate = init.Candidate
+	}
+	fields := strings.Fields(candidate)
+	if len(fields) < 8 || !strings.HasPrefix(strings.TrimPrefix(fields[0], "a="), "candidate:") || fields[6] != "typ" {
+		return
+	}
+	switch fields[7] {
+	case "host", "srflx", "prflx", "relay":
+		kind = fields[7]
+	}
+	switch strings.ToLower(fields[2]) {
+	case "udp":
+		transport = "udp"
+	case "tcp":
+		transport = "tcp"
+	}
+	if ip := net.ParseIP(fields[4]); ip != nil {
+		if ip.To4() != nil {
+			family = "ipv4"
+		} else {
+			family = "ipv6"
+		}
+	} else if strings.HasSuffix(strings.ToLower(fields[4]), ".local") {
+		family = "mdns"
+	}
+	return
+}
+
 // ICE offers route by target ID; answers echo the PunchHole return route.
 func (s *Server) handleIceCandidate(msg *pb.IceCandidate, sender string) {
 	if msg == nil {
 		return
 	}
 	targetID := strings.TrimSpace(msg.Id)
+	direction, result := "offer", "forward_failed"
+	defer func() {
+		kind, family, transport := iceCandidateMetadata(msg.Candidate)
+		log.Printf("[ICE] direction=%s type=%s family=%s transport=%s result=%s", direction, kind, family, transport, result)
+	}()
 	if targetID == "" {
+		direction = "answer"
 		route, ok := s.iceReturnRoutes.Load(string(msg.SocketAddr))
 		if !ok || sender == "" || msg.SessionKey == "" {
+			result = "no_return_route"
 			return
 		}
 		ice := route.(*iceReturnRoute)
 		addr, err := net.ResolveUDPAddr("udp", sender)
 		if err != nil || time.Since(ice.createdAt) > iceReturnTTL ||
 			!s.relayResponseSourceMatchesTarget(ice.targetID, addr) {
+			result = "invalid_or_expired_return_route"
 			return
 		}
 		if id := s.peerIDForAddr(addr); id != "" && id != ice.targetID {
+			result = "source_mismatch"
 			return
 		}
-		if err := ice.write(&pb.RendezvousMessage{Union: &pb.RendezvousMessage_IceCandidate{IceCandidate: msg}}); err != nil {
-			log.Printf("[signal] ICE return route write: %v", err)
+		if err := ice.write(&pb.RendezvousMessage{Union: &pb.RendezvousMessage_IceCandidate{IceCandidate: msg}}); err == nil {
+			result = "forwarded"
 		}
 		return
 	}
 	target := s.peers.Get(targetID)
 	if target == nil || target.IsExpired(config.RegTimeout) {
+		result = "target_unavailable"
 		return
 	}
 	fwd := &pb.RendezvousMessage{
@@ -2306,8 +2359,8 @@ func (s *Server) handleIceCandidate(msg *pb.IceCandidate, sender string) {
 			IceCandidate: msg,
 		},
 	}
-	if !s.sendToPeer(targetID, fwd) && target.UDPAddr != nil {
-		s.sendUDP(fwd, target.UDPAddr)
+	if s.sendToPeer(targetID, fwd) || (target.UDPAddr != nil && s.sendUDP(fwd, target.UDPAddr)) {
+		result = "forwarded"
 	}
 }
 
