@@ -2,9 +2,9 @@
 # BetterDesk Docker Images - Build & Publish to GitHub Container Registry
 # =============================================================================
 # Images:
-#   ghcr.io/<owner>/betterdesk-server
-#   ghcr.io/<owner>/betterdesk-console
-#   ghcr.io/<owner>/betterdesk          (all-in-one)
+#   ghcr.io/yyyxuu/betterdesk-server
+#   ghcr.io/yyyxuu/betterdesk-console
+#   ghcr.io/yyyxuu/betterdesk          (all-in-one)
 #
 # Tags:
 #   - GitHub Release (stable): semver, v*, major.minor, latest
@@ -47,9 +47,7 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  # GHCR repository names are lowercase; github.repository_owner preserves
-  # the display casing ("UNITRONIX") and cannot be lowercased in expressions.
-  IMAGE_PREFIX: ghcr.io/unitronix
+  IMAGE_PREFIX: ghcr.io/yyyxuu
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
@@ -103,7 +101,8 @@ jobs:
             echo "GHCR auth probe attempt $attempt/$max"
             if token=$(curl -fsS -m 20 \
                  -u "${GHCR_USER}:${GHCR_TOKEN}" \
-                 "https://${REGISTRY}/token?scope=repository%3Aunitronix%2Fbetterdesk-server%3Apush&service=${REGISTRY}" \
+                 --get --data-urlencode "scope=repository:${IMAGE_PREFIX#*/}/betterdesk-server:push" \
+                 --data-urlencode "service=${REGISTRY}" "https://${REGISTRY}/token" \
                  | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'); then
               if [ -n "$token" ]; then
                 echo "GHCR preflight OK — registry issued a push token."
@@ -632,9 +631,9 @@ jobs:
             echo "Requested tag: \`${requested_tag}\`"
             echo "Product version: \`${pin_ver}\`"
             echo ""
-            echo "- \`ghcr.io/${{ github.repository_owner }}/betterdesk-server\`"
-            echo "- \`ghcr.io/${{ github.repository_owner }}/betterdesk-console\`"
-            echo "- \`ghcr.io/${{ github.repository_owner }}/betterdesk\`"
+            echo "- \`${IMAGE_PREFIX}/betterdesk-server\`"
+            echo "- \`${IMAGE_PREFIX}/betterdesk-console\`"
+            echo "- \`${IMAGE_PREFIX}/betterdesk\`"
             echo ""
             echo "### Pin a version (production — recommended)"
             echo "\`\`\`bash"

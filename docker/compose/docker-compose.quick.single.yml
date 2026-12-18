@@ -35,7 +35,7 @@
 
 services:
   betterdesk:
-    image: ghcr.io/unitronix/betterdesk:${BETTERDESK_IMAGE_TAG:-3.6.79}
+    image: ghcr.io/yyyxuu/betterdesk:${BETTERDESK_IMAGE_TAG:-3.6.79}
     container_name: betterdesk
     hostname: betterdesk
     ports:

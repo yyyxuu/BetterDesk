@@ -209,7 +209,7 @@ jobs:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         with:
-          image-ref: ghcr.io/unitronix/${{ matrix.image }}:latest
+          image-ref: ghcr.io/yyyxuu/${{ matrix.image }}:latest
           format: sarif
           output: trivy-rescan-${{ matrix.name }}.sarif
           exit-code: 0
